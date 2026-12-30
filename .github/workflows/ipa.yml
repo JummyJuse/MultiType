@@ -1,0 +1,44 @@
+name: Build MultiType IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: |
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          xcodegen generate
+      - name: Validate font mappings
+        run: |
+          swiftc Shared/TypeTools.swift Tests/main.swift -o /tmp/test-multitype
+          /tmp/test-multitype
+      - name: Build app and keyboard
+        run: |
+          set -o pipefail
+          xcodebuild -project MultiType.xcodeproj -scheme MultiType -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath Build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R Build/Build/Products/Release-iphoneos/MultiType.app Payload/
+          test -f Payload/MultiType.app/MultiType
+          test -f Payload/MultiType.app/PlugIns/MultiTypeKeyboard.appex/MultiTypeKeyboard
+          /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' Payload/MultiType.app/PlugIns/MultiTypeKeyboard.appex/Info.plist
+          zip -qr MultiType.ipa Payload
+          unzip -t MultiType.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MultiType-IPA
+          path: MultiType.ipa
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: Build-logs
+          path: build.log
+          if-no-files-found: ignore
