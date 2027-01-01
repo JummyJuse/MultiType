@@ -86,7 +86,7 @@ struct SetupView: View {
 
 
 struct CustomLayoutEditor: View {
-    @State private var letters = CustomLetters.original
+    @State private var letters = Array(repeating: "e", count: 26)
     @State private var selected = 0
     @State private var replacement = ""
     @State private var saved = ""
@@ -126,6 +126,13 @@ struct CustomLayoutEditor: View {
                         }
                     }.disabled(replacement.count != 1 || replacement.first?.isLetter != true)
                 }
+                Button("Fill every key with this letter") {
+                    guard replacement.count == 1, replacement.first?.isLetter == true else { return }
+                    letters = Array(repeating: replacement, count: 26)
+                    persist()
+                    editing = false
+                }.disabled(replacement.count != 1 || replacement.first?.isLetter != true)
+                Text("With autocorrect enabled, each key remembers its QWERTY position. Type with the repeated letters, then press space to reveal and correct the intended word.").font(.footnote)
                 Button("Reset to QWERTY", role: .destructive) {
                     letters = CustomLetters.original
                     replacement = letters[selected]

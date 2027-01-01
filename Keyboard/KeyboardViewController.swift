@@ -22,7 +22,10 @@ final class KeyboardViewController: UIInputViewController {
     private var page = 0
     private var autocorrect = true
     private var customMode = false
-    private var customLetters = CustomLetters.original
+    private var customLetters = Array(repeating: "e", count: 26)
+    private var customVisible = ""
+    private var customIntent = ""
+    private var customDocument: UUID?
     private var correctionLanguage = "en"
     private let checker = UITextChecker()
     private var suggestionButtons: [UIButton] = []
@@ -70,7 +73,7 @@ final class KeyboardViewController: UIInputViewController {
         generation += 1
         clipboardHistory.removeAll()
         deleteTimer?.invalidate(); deleteTimer = nil
-        lastCorrection = nil; skipCorrectionWord = nil
+        lastCorrection = nil; skipCorrectionWord = nil; clearCustomTracking()
         draft = ""; translated = ""; composing = false
     }
     override func viewWillAppear(_ animated: Bool) {
@@ -253,11 +256,17 @@ final class KeyboardViewController: UIInputViewController {
             rows = [Array(Extras.faces[0..<4]),Array(Extras.faces[4..<7]),Array(Extras.faces[7...])]
         }
         for (index, letters) in rows.enumerated() {
-            var buttons = letters.map { letter -> UIButton in
+            var buttons = letters.enumerated().map { keyIndex, letter -> UIButton in
                 let upper = letter.uppercased()
                 let value = page == 0 && (shift || caps) && upper.count == 1 ? upper : letter
                 let display = composing || customMode ? value : style.apply(value)
-                let b = key(display, large: page != 4) { [weak self] in self?.type(value) }
+                let physical = CustomLetters.rows(CustomLetters.original)
+                var intended: String? = nil
+                if page == 0 && customMode {
+                    let mapped = physical[index][keyIndex]
+                    intended = (shift || caps) ? mapped.uppercased() : mapped
+                }
+                let b = key(display, large: page != 4) { [weak self] in self?.type(value, intended: intended) }
                 return b
             }
             if index == 2 {
@@ -304,16 +313,35 @@ final class KeyboardViewController: UIInputViewController {
         else { caps = false; shift.toggle() }
         lastShift = now; manualShift = true; build()
     }
-    private func type(_ value: String) {
+    private func type(_ value: String, intended: String? = nil) {
         layoutNotice = ""
         if composing {
             guard draft.count < 3000 else { return }
             draft += value; changed()
         } else {
             lastCorrection = nil
-            if value == " ", canCorrect, let word = currentWord(),
-               skipCorrectionWord != word, let correction = spelling(for: word).correction,
-               replaceCurrentWord(word, with: correction) {
+            if customMode {
+                if value == " " {
+                    if canCorrect, customTrackingValid, let correction = customCorrection(),
+                       replaceCurrentWord(customVisible, with: correction) {
+                        lastCorrection = (customVisible, correction)
+                    }
+                    clearCustomTracking()
+                } else if let intended {
+                    if !customTrackingValid {
+                        clearCustomTracking()
+                        if currentWord() == nil && textDocumentProxy.selectedText?.isEmpty != false {
+                            customDocument = textDocumentProxy.documentIdentifier
+                        }
+                    }
+                    if customDocument == textDocumentProxy.documentIdentifier {
+                        customVisible += value
+                        customIntent += intended
+                    }
+                } else { clearCustomTracking() }
+            } else if value == " ", canCorrect, let word = currentWord(),
+                      skipCorrectionWord != word, let correction = spelling(for: word).correction,
+                      replaceCurrentWord(word, with: correction) {
                 lastCorrection = (word, correction)
             }
             textDocumentProxy.insertText(customMode ? value : style.apply(value))
@@ -338,8 +366,13 @@ final class KeyboardViewController: UIInputViewController {
                 textDocumentProxy.insertText(last.original)
                 skipCorrectionWord = last.original
                 lastCorrection = nil
+                clearCustomTracking()
             } else {
                 lastCorrection = nil
+                if customTrackingValid {
+                    customVisible.removeLast(); customIntent.removeLast()
+                    if customVisible.isEmpty { clearCustomTracking() }
+                } else { clearCustomTracking() }
                 textDocumentProxy.deleteBackward()
             }
         }
@@ -348,13 +381,24 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var canCorrect: Bool {
-        guard autocorrect, !composing, !customMode, style == .plain,
+        guard autocorrect, !composing, (customMode || style == .plain),
               textDocumentProxy.autocorrectionType != .no else { return false }
         switch textDocumentProxy.keyboardType {
         case .emailAddress, .URL, .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad, .namePhonePad:
             return false
         default: return true
         }
+    }
+    private var customTrackingValid: Bool {
+        !customVisible.isEmpty && customDocument == textDocumentProxy.documentIdentifier &&
+            currentWord() == customVisible
+    }
+    private func clearCustomTracking() {
+        customVisible = ""; customIntent = ""; customDocument = nil
+    }
+    private func customCorrection() -> String? {
+        guard customTrackingValid, !customIntent.isEmpty else { return nil }
+        return spelling(for: customIntent).correction ?? customIntent
     }
     private func currentWord() -> String? {
         guard textDocumentProxy.selectedText?.isEmpty != false,
@@ -394,7 +438,13 @@ final class KeyboardViewController: UIInputViewController {
         guard suggestionButtons.count == 3 else { return }
         shownSuggestions = []
         if !layoutNotice.isEmpty { shownSuggestions = [layoutNotice] }
-        else if customMode { shownSuggestions = ["Custom letters"] }
+        else if customMode {
+            if canCorrect, customTrackingValid {
+                let corrected = customCorrection() ?? customIntent
+                shownSuggestions = [customVisible, corrected]
+                if corrected != customIntent { shownSuggestions.append(customIntent) }
+            } else { shownSuggestions = [autocorrect ? "Custom · positional" : "Custom letters"] }
+        }
         else if canCorrect, let word = currentWord() { shownSuggestions = [word] + spelling(for: word).options }
         else { shownSuggestions = [canCorrect ? "Autocorrect on" : "Autocorrect off"] }
         for (i, button) in suggestionButtons.enumerated() {
@@ -414,7 +464,7 @@ final class KeyboardViewController: UIInputViewController {
             guard replaceCurrentWord(word, with: shownSuggestions[index]) else { return }
             textDocumentProxy.insertText(" ")
         }
-        skipCorrectionWord = nil; manualShift = false
+        clearCustomTracking(); skipCorrectionWord = nil; manualShift = false
         if updateCapitalization() { build() } else { refreshSuggestions() }
     }
     @discardableResult private func updateCapitalization() -> Bool {
@@ -431,7 +481,7 @@ final class KeyboardViewController: UIInputViewController {
         let changed = shift != desired; shift = desired; return changed
     }
     private func setCustom(_ active: Bool) {
-        customMode = active; prefs.set(active, forKey: "customMode"); page = 0
+        clearCustomTracking(); customMode = active; prefs.set(active, forKey: "customMode"); page = 0
         shift = false; caps = false; manualShift = false
         updateCapitalization(); build()
     }
@@ -444,6 +494,7 @@ final class KeyboardViewController: UIInputViewController {
         layoutNotice = "Layout imported"; setCustom(true)
     }
     private func toggleCompose() {
+        clearCustomTracking()
         if composing {
             clearDraft(); composing = false
         } else {

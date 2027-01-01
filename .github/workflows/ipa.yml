@@ -32,7 +32,13 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' Payload/MultiType.app/PlugIns/MultiTypeKeyboard.appex/Info.plist
           zip -qr MultiType.ipa Payload
           unzip -t MultiType.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MultiType-IPA
+          path: MultiType.ipa
       - name: Prepare re-signable iLoader package
+        id: adhoc
+        continue-on-error: true
         run: |
           codesign --force --sign - --timestamp=none Payload/MultiType.app/PlugIns/MultiTypeKeyboard.appex
           codesign --force --sign - --timestamp=none Payload/MultiType.app
@@ -41,13 +47,10 @@ jobs:
           zip -qr MultiType-iLoader.ipa Payload
           unzip -t MultiType-iLoader.ipa
       - uses: actions/upload-artifact@v4
+        if: steps.adhoc.outcome == 'success'
         with:
           name: MultiType-iLoader
           path: MultiType-iLoader.ipa
-      - uses: actions/upload-artifact@v4
-        with:
-          name: MultiType-IPA
-          path: MultiType.ipa
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
