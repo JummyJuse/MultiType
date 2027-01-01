@@ -21,3 +21,7 @@ Apple TranslationSession is used directly with preinstalled languages (iOS 26). 
 
 ## Build
 Install Xcode 26+ and XcodeGen; run `xcodegen generate`, open MultiType.xcodeproj, set signing for both targets, and build. GitHub Actions builds and verifies the unsigned app and extension in a single IPA.
+
+## Typing update
+- Standard layout has staggered letter rows, wider shift/delete keys, a direct ABC/123 switch and a suggestion strip. Autocorrect runs in the active app's editable field when you press space; it uses the local UITextChecker dictionary rather than Apple's private keyboard prediction engine. Tap a suggestion to accept it, or backspace immediately after a correction to undo it. Autocorrect is disabled for styled text, custom letter mode, and fields that request no autocorrection.
+- Custom layout: open the companion app, edit each of the 26 letter keys, tap Copy layout, and choose ••• > Layout > Import copied layout in MultiType. Full Access is needed for clipboard import. The layout is saved in keyboard preferences; no additional App ID or App Group entitlement is required. Switch between standard and custom mode from the same menu.

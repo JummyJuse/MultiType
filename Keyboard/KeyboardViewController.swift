@@ -20,6 +20,17 @@ final class KeyboardViewController: UIInputViewController {
     private var caps = false
     private var lastShift = Date.distantPast
     private var page = 0
+    private var autocorrect = true
+    private var customMode = false
+    private var customLetters = CustomLetters.original
+    private var correctionLanguage = "en"
+    private let checker = UITextChecker()
+    private var suggestionButtons: [UIButton] = []
+    private var shownSuggestions: [String] = []
+    private var skipCorrectionWord: String?
+    private var lastCorrection: (original: String, corrected: String)?
+    private var layoutNotice = ""
+    private var manualShift = false
     private var task: Task<Void, Never>?
     private var generation = 0
     private var root = UIStackView()
@@ -44,6 +55,12 @@ final class KeyboardViewController: UIInputViewController {
         haptics = prefs.object(forKey: "haptics") as? Bool ?? true
         live = prefs.object(forKey: "live") as? Bool ?? true
         autoDetect = prefs.bool(forKey: "autoDetect")
+        autocorrect = prefs.object(forKey: "autocorrect") as? Bool ?? true
+        customMode = prefs.bool(forKey: "customMode")
+        correctionLanguage = prefs.string(forKey: "correctionLanguage") ?? "en"
+        let stored = prefs.stringArray(forKey: "customLetters") ?? []
+        if CustomLetters.valid(stored) { customLetters = stored }
+        updateCapitalization()
         build()
     }
 
@@ -52,11 +69,23 @@ final class KeyboardViewController: UIInputViewController {
         task?.cancel()
         generation += 1
         clipboardHistory.removeAll()
+        deleteTimer?.invalidate(); deleteTimer = nil
+        lastCorrection = nil; skipCorrectionWord = nil
         draft = ""; translated = ""; composing = false
     }
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        updateCapitalization()
         build()
+    }
+
+    override func textDidChange(_ textInput: UITextInput?) {
+        super.textDidChange(textInput)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isViewLoaded else { return }
+            if self.updateCapitalization() { self.build() }
+            else { self.refreshSuggestions() }
+        }
     }
 
     private func stack(_ axis: NSLayoutConstraint.Axis, spacing: CGFloat = 5) -> UIStackView {
@@ -67,13 +96,13 @@ final class KeyboardViewController: UIInputViewController {
     private func key(_ title: String, large: Bool = false, highlighted: Bool = false, action: (() -> Void)? = nil) -> UIButton {
         let b = UIButton(type: .system)
         b.setTitle(title, for: .normal)
-        b.titleLabel?.font = .systemFont(ofSize: large ? 20 : 12, weight: large ? .regular : .semibold)
+        b.titleLabel?.font = .systemFont(ofSize: large ? 22 : 12, weight: large ? .regular : .semibold)
         b.titleLabel?.adjustsFontSizeToFitWidth = true
         b.titleLabel?.minimumScaleFactor = 0.5
         b.titleLabel?.lineBreakMode = .byClipping
         b.setTitleColor(highlighted ? UIColor(white: 0.08, alpha: 1) : ink, for: .normal)
         b.backgroundColor = highlighted ? accent : keyColor
-        b.layer.cornerRadius = 8
+        b.layer.cornerRadius = 6
         b.clipsToBounds = true
         b.accessibilityLabel = title
         if let action {
@@ -99,6 +128,17 @@ final class KeyboardViewController: UIInputViewController {
         buttons.forEach { s.addArrangedSubview($0) }
         return s
     }
+    // Weighted rows keep letters aligned and the function keys wider.
+    private func weightedRow(_ views: [UIView], weights: [CGFloat]) -> UIStackView {
+        let s = stack(.horizontal, spacing: 5)
+        for v in views { s.addArrangedSubview(v) }
+        if let first = views.first, let base = weights.first {
+            for i in 1..<views.count {
+                views[i].widthAnchor.constraint(equalTo: first.widthAnchor, multiplier: weights[i] / base).isActive = true
+            }
+        }
+        return s
+    }
     private func label(_ label: UILabel, font: UIFont, color: UIColor) {
         label.font = font; label.textColor = color; label.numberOfLines = 2
         label.lineBreakMode = .byTruncatingTail
@@ -107,6 +147,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func build() {
         guard isViewLoaded else { return }
+        suggestionButtons.removeAll()
         root.removeFromSuperview()
         heightConstraint?.isActive = false
         view.backgroundColor = bg
@@ -119,7 +160,8 @@ final class KeyboardViewController: UIInputViewController {
             root.topAnchor.constraint(equalTo: view.topAnchor, constant: 5),
             root.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -5)
         ])
-        let height = view.heightAnchor.constraint(equalToConstant: composing ? 342 : 258)
+        let wide = view.bounds.width > 600
+        let height = view.heightAnchor.constraint(equalToConstant: composing ? (wide ? 410 : 378) : (wide ? 322 : 284))
         height.priority = .defaultHigh
         height.isActive = true; heightConstraint = height
         let fontMenu = FontStyle.allCases.map { f in
@@ -128,6 +170,24 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         let settings: [UIMenuElement] = [
+            UIMenu(title: "Layout", children: [
+                menuAction("Standard QWERTY", checked: !customMode) { [weak self] in self?.setCustom(false) },
+                menuAction("Custom letters", checked: customMode) { [weak self] in self?.setCustom(true) },
+                menuAction("Import copied layout") { [weak self] in self?.importLayout() }
+            ]),
+            menuAction("Autocorrect on space", checked: autocorrect) { [weak self] in
+                guard let self else { return }; autocorrect.toggle(); prefs.set(autocorrect, forKey: "autocorrect"); build()
+            },
+            UIMenu(title: "Autocorrect language", children: TypingLanguage.choices.map { lang in
+                menuAction(lang.name, checked: lang.id == correctionLanguage) { [weak self] in
+                    self?.correctionLanguage = lang.id; self?.prefs.set(lang.id, forKey: "correctionLanguage"); self?.build()
+                }
+            }),
+            UIMenu(title: "Symbols", children: [
+                menuAction("Math / Symbols") { [weak self] in self?.setPage(2) },
+                menuAction("Accents / More") { [weak self] in self?.setPage(3) },
+                menuAction("Kaomoji") { [weak self] in self?.setPage(4) }
+            ]),
             UIMenu(title: "Theme", children: ["Midnight","OLED","Lavender","Paper"].map { t in
                 menuAction(t, checked: t == theme) { [weak self] in self?.theme = t; self?.prefs.set(t, forKey: "theme"); self?.build() }
             }),
@@ -143,7 +203,7 @@ final class KeyboardViewController: UIInputViewController {
             menuKey("Clipboard", items: clipboardMenu()),
             menuKey("•••", items: settings)
         ])
-        toolbar.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        toolbar.heightAnchor.constraint(equalToConstant: 30).isActive = true
         root.addArrangedSubview(toolbar)
         if composing {
             let from = menuKey(autoDetect ? "Auto" : TypingLanguage.get(source).name, items: languageMenu(from: true))
@@ -166,13 +226,23 @@ final class KeyboardViewController: UIInputViewController {
             actions.heightAnchor.constraint(equalToConstant: 28).isActive = true
             root.addArrangedSubview(actions)
             updatePreview()
-        } else { insertButton = nil }
+        } else {
+            insertButton = nil
+            let suggestions = (0..<3).map { i in
+                key(" ") { [weak self] in self?.chooseSuggestion(i) }
+            }
+            suggestionButtons = suggestions
+            let bar = row(suggestions)
+            bar.heightAnchor.constraint(equalToConstant: 30).isActive = true
+            root.addArrangedSubview(bar)
+            refreshSuggestions()
+        }
 
         let keys = stack(.vertical, spacing: 4)
         keys.distribution = .fillEqually
         let rows: [[String]]
         if page == 0 {
-            rows = [Array("qwertyuiop"),Array("asdfghjkl"),Array("zxcvbnm")].map { $0.map(String.init) }
+            rows = CustomLetters.rows(customMode ? customLetters : CustomLetters.original)
         } else if page == 1 {
             rows = [Array("1234567890"),Array("@#$%&-+()"),Array(".,?!'/:;")].map { $0.map(String.init) }
         } else if page == 2 {
@@ -184,8 +254,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         for (index, letters) in rows.enumerated() {
             var buttons = letters.map { letter -> UIButton in
-                let value = page == 0 && (shift || caps) ? letter.uppercased() : letter
-                let display = composing ? value : style.apply(value)
+                let upper = letter.uppercased()
+                let value = page == 0 && (shift || caps) && upper.count == 1 ? upper : letter
+                let display = composing || customMode ? value : style.apply(value)
                 let b = key(display, large: page != 4) { [weak self] in self?.type(value) }
                 return b
             }
@@ -196,24 +267,23 @@ final class KeyboardViewController: UIInputViewController {
                 backspace.addGestureRecognizer(hold)
                 buttons.append(backspace)
             }
-            keys.addArrangedSubview(row(buttons))
+            if page == 0 && index == 1 {
+                keys.addArrangedSubview(weightedRow([UIView()] + buttons + [UIView()], weights: [0.43] + Array(repeating: 1, count: 9) + [0.43]))
+            } else if page == 0 && index == 2 {
+                keys.addArrangedSubview(weightedRow(buttons, weights: [1.45] + Array(repeating: 1, count: 7) + [1.45]))
+            } else {
+                keys.addArrangedSubview(row(buttons))
+            }
         }
         let globe = key("🌐")
         globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
         globe.accessibilityLabel = "Next keyboard"
-        let mode = menuKey(page == 0 ? "123" : "ABC", items: [
-            menuAction("Letters", checked: page == 0) { [weak self] in self?.setPage(0) },
-            menuAction("Numbers", checked: page == 1) { [weak self] in self?.setPage(1) },
-            menuAction("Math / Symbols", checked: page == 2) { [weak self] in self?.setPage(2) },
-            menuAction("Accents / More", checked: page == 3) { [weak self] in self?.setPage(3) },
-            menuAction("Kaomoji", checked: page == 4) { [weak self] in self?.setPage(4) }
-        ])
-        let bottom = stack(.horizontal, spacing: 4)
-        let space = key("space") { [weak self] in self?.type(" ") }
-        [globe,mode,space,key("↵") { [weak self] in self?.type("\n") }].forEach { bottom.addArrangedSubview($0) }
-        globe.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.14).isActive = true
-        mode.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.18).isActive = true
-        bottom.arrangedSubviews.last?.widthAnchor.constraint(equalTo: bottom.widthAnchor, multiplier: 0.18).isActive = true
+        let mode = key(page == 0 ? "123" : "ABC") { [weak self] in
+            guard let self else { return }; setPage(page == 0 ? 1 : 0)
+        }
+        let space = key(customMode ? "custom · space" : "space") { [weak self] in self?.type(" ") }
+        let returnKey = key("return") { [weak self] in self?.type("\n") }
+        let bottom = weightedRow([mode, globe, space, returnKey], weights: [1.4, 1, 5.2, 1.8])
         keys.addArrangedSubview(bottom)
         root.addArrangedSubview(keys)
     }
@@ -232,18 +302,146 @@ final class KeyboardViewController: UIInputViewController {
         let now = Date()
         if now.timeIntervalSince(lastShift) < 0.35 { caps.toggle(); shift = caps }
         else { caps = false; shift.toggle() }
-        lastShift = now; build()
+        lastShift = now; manualShift = true; build()
     }
     private func type(_ value: String) {
+        layoutNotice = ""
         if composing {
             guard draft.count < 3000 else { return }
             draft += value; changed()
-        } else { textDocumentProxy.insertText(style.apply(value)) }
-        if page == 0 && shift && !caps && value.first?.isLetter == true { shift = false; build() }
+        } else {
+            lastCorrection = nil
+            if value == " ", canCorrect, let word = currentWord(),
+               skipCorrectionWord != word, let correction = spelling(for: word).correction,
+               replaceCurrentWord(word, with: correction) {
+                lastCorrection = (word, correction)
+            }
+            textDocumentProxy.insertText(customMode ? value : style.apply(value))
+            skipCorrectionWord = nil
+        }
+        if page == 0 && shift && !caps && value.first?.isLetter == true {
+            shift = false; manualShift = false; build()
+        } else {
+            if value == " " || value == "\n" || value == "." || value == "!" || value == "?" { manualShift = false }
+            if updateCapitalization() { build() } else { refreshSuggestions() }
+        }
     }
+
     private func backspace() {
+        layoutNotice = ""
         if composing { if !draft.isEmpty { draft.removeLast(); changed() } }
-        else { textDocumentProxy.deleteBackward() }
+        else {
+            if let last = lastCorrection,
+               textDocumentProxy.documentContextBeforeInput?.hasSuffix(last.corrected + " ") == true,
+               textDocumentProxy.selectedText?.isEmpty != false {
+                for _ in last.corrected + " " { textDocumentProxy.deleteBackward() }
+                textDocumentProxy.insertText(last.original)
+                skipCorrectionWord = last.original
+                lastCorrection = nil
+            } else {
+                lastCorrection = nil
+                textDocumentProxy.deleteBackward()
+            }
+        }
+        manualShift = false
+        if updateCapitalization() { build() } else { refreshSuggestions() }
+    }
+
+    private var canCorrect: Bool {
+        guard autocorrect, !composing, !customMode, style == .plain,
+              textDocumentProxy.autocorrectionType != .no else { return false }
+        switch textDocumentProxy.keyboardType {
+        case .emailAddress, .URL, .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad, .namePhonePad:
+            return false
+        default: return true
+        }
+    }
+    private func currentWord() -> String? {
+        guard textDocumentProxy.selectedText?.isEmpty != false,
+              let before = textDocumentProxy.documentContextBeforeInput,
+              textDocumentProxy.documentContextAfterInput?.first?.isLetter != true else { return nil }
+        let token = String(before.reversed().prefix { $0.isLetter || $0 == "'" || $0 == "’" }.reversed())
+        guard !token.isEmpty, token.first?.isLetter == true else { return nil }
+        let prefix = before.dropLast(token.count)
+        if let last = prefix.last, last == "@" || last == "/" || last == "#" || last.isNumber { return nil }
+        return token
+    }
+    private func dictionaryLanguage() -> String? {
+        let choices = UITextChecker.availableLanguages
+        let preferred = correctionLanguage == "en" ? "en_US" : correctionLanguage
+        return choices.first { $0 == preferred } ??
+            choices.first { $0.hasPrefix(correctionLanguage + "_") || $0.hasPrefix(correctionLanguage + "-") }
+    }
+    private func spelling(for word: String) -> (correction: String?, options: [String]) {
+        guard let language = dictionaryLanguage(), word.count <= 40 else { return (nil, []) }
+        let range = NSRange(location: 0, length: (word as NSString).length)
+        let miss = checker.rangeOfMisspelledWord(in: word, range: range, startingAt: 0, wrap: false, language: language)
+        if miss.location != NSNotFound, miss.length == range.length {
+            let guesses = (checker.guesses(forWordRange: range, in: word, language: language) ?? []).filter { $0.caseInsensitiveCompare(word) != .orderedSame }
+            let candidate = word.count >= 2 && !(word.count > 1 && word == word.uppercased()) ? guesses.first : nil
+            return (candidate, Array(guesses.prefix(2)))
+        }
+        let completions = checker.completions(forPartialWordRange: range, in: word, language: language) ?? []
+        return (nil, Array(completions.filter { $0 != word }.prefix(2)))
+    }
+    private func replaceCurrentWord(_ expected: String, with replacement: String) -> Bool {
+        guard currentWord() == expected else { return false }
+        for _ in expected { textDocumentProxy.deleteBackward() }
+        textDocumentProxy.insertText(replacement)
+        return true
+    }
+    private func refreshSuggestions() {
+        guard suggestionButtons.count == 3 else { return }
+        shownSuggestions = []
+        if !layoutNotice.isEmpty { shownSuggestions = [layoutNotice] }
+        else if customMode { shownSuggestions = ["Custom letters"] }
+        else if canCorrect, let word = currentWord() { shownSuggestions = [word] + spelling(for: word).options }
+        else { shownSuggestions = [canCorrect ? "Autocorrect on" : "Autocorrect off"] }
+        for (i, button) in suggestionButtons.enumerated() {
+            let title = i < shownSuggestions.count ? shownSuggestions[i] : ""
+            button.setTitle(title, for: .normal)
+            button.isEnabled = canCorrect && currentWord() != nil && i < shownSuggestions.count && layoutNotice.isEmpty
+            button.alpha = title.isEmpty ? 0.35 : 1
+        }
+    }
+    private func chooseSuggestion(_ index: Int) {
+        guard canCorrect, let word = currentWord(), shownSuggestions.first == word,
+              index < shownSuggestions.count else { return }
+        if index == 0 {
+            skipCorrectionWord = word
+            textDocumentProxy.insertText(" ")
+        } else {
+            guard replaceCurrentWord(word, with: shownSuggestions[index]) else { return }
+            textDocumentProxy.insertText(" ")
+        }
+        skipCorrectionWord = nil; manualShift = false
+        if updateCapitalization() { build() } else { refreshSuggestions() }
+    }
+    @discardableResult private func updateCapitalization() -> Bool {
+        guard page == 0, !caps, !manualShift, !customMode else { return false }
+        let before = composing ? draft : (textDocumentProxy.documentContextBeforeInput ?? "")
+        let trimmed = before.trimmingCharacters(in: .whitespacesAndNewlines)
+        let desired: Bool
+        switch textDocumentProxy.autocapitalizationType ?? .sentences {
+        case .none: desired = false
+        case .allCharacters: desired = true
+        case .words: desired = before.last?.isWhitespace ?? true
+        default: desired = trimmed.isEmpty || before.last == "\n" || (before.last?.isWhitespace == true && ".!?".contains(trimmed.last ?? " "))
+        }
+        let changed = shift != desired; shift = desired; return changed
+    }
+    private func setCustom(_ active: Bool) {
+        customMode = active; prefs.set(active, forKey: "customMode"); page = 0
+        shift = false; caps = false; manualShift = false
+        updateCapitalization(); build()
+    }
+    private func importLayout() {
+        guard hasFullAccess else { layoutNotice = "Enable Full Access"; refreshSuggestions(); return }
+        guard let text = UIPasteboard.general.string, let letters = CustomLetters.decode(text) else {
+            layoutNotice = "Copy layout in app"; refreshSuggestions(); return
+        }
+        customLetters = letters; prefs.set(letters, forKey: "customLetters")
+        layoutNotice = "Layout imported"; setCustom(true)
     }
     private func toggleCompose() {
         if composing {

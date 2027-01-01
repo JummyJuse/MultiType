@@ -79,3 +79,26 @@ enum Extras {
     static let symbols = ["→","←","↑","↓","↔","∞","π","√","≈","≠","≤","≥","±","×","÷","Ω","μ","∆","∑","∫","°","©","™","★","☆","♡","♥","✦","✧","♪","✓","•","…","—","¿","¡","ñ","é","á","í","ó","ú","ü","ç"]
     static let faces = ["(•‿•)","(¬_¬)","(╥﹏╥)","(ง'̀-'́)ง","(づ｡◕‿‿◕｡)づ","(¬‿¬)","¯\\_(ツ)_/¯","(｡♥‿♥｡)","(◕ᴗ◕✿)","(⌐■_■)"]
 }
+
+
+// A versioned, validated layout exchange. No shared signing entitlement required.
+enum CustomLetters {
+    static let original = Array("qwertyuiopasdfghjklzxcvbnm").map(String.init)
+    static let prefix = "MultiType-layout-v1:"
+    static func valid(_ letters: [String]) -> Bool {
+        letters.count == 26 && letters.allSatisfy { $0.count == 1 && $0.first?.isLetter == true }
+    }
+    static func encode(_ letters: [String]) -> String? {
+        guard valid(letters) else { return nil }
+        return prefix + letters.joined(separator: "|")
+    }
+    static func decode(_ text: String) -> [String]? {
+        guard text.hasPrefix(prefix) else { return nil }
+        let letters = String(text.dropFirst(prefix.count)).components(separatedBy: "|")
+        return valid(letters) ? letters : nil
+    }
+    static func rows(_ letters: [String]) -> [[String]] {
+        let v = valid(letters) ? letters : original
+        return [Array(v[0..<10]), Array(v[10..<19]), Array(v[19..<26])]
+    }
+}
